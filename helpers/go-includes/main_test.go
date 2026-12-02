@@ -59,6 +59,31 @@ func TestInvalidEmbedQuote(t *testing.T) {
 	}
 }
 
+// A file is read as go/build reads it: imports that don't parse fail the
+// module, and a syntax error after them is left for the linter to report.
+func TestOnlyUnparsableImportsFailAModule(t *testing.T) {
+	root := fixture(t, map[string]string{
+		"body/go.mod":     "module example.com/body\n",
+		"body/main.go":    "package body\n//go:embed a.txt\nvar a string\nfunc {\n",
+		"imports/go.mod":  "module example.com/imports\n",
+		"imports/a.go":    "package imports\nimport {\n",
+		"imports/b/b.go":  "package b\nimport {\n",
+		"imports/main.go": "package imports\n",
+	})
+	index, err := indexLocal(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	includes, err := index.includesFor("body")
+	if err != nil || !slices.Contains(includes, "body/a.txt") {
+		t.Fatalf("body: got %v, %v, want body/a.txt among them", includes, err)
+	}
+	_, err = index.includesFor("imports")
+	if err == nil || !strings.HasPrefix(err.Error(), "imports/a.go:2:") {
+		t.Fatalf("imports: got %v, want the error of the first file that doesn't parse", err)
+	}
+}
+
 func TestModuleIsolationAndTransitiveReplaces(t *testing.T) {
 	root := fixture(t, map[string]string{
 		"app/go.mod":         "module example.com/app\nreplace example.com/lib => ../lib\n",
@@ -361,7 +386,7 @@ func TestRunRecordsAModulesError(t *testing.T) {
 	root := fixture(t, map[string]string{
 		"good/go.mod": "module example.com/good\n",
 		"bad/go.mod":  "module example.com/bad\n",
-		"bad/bad.go":  "package bad\n\nfunc {\n",
+		"bad/bad.go":  "package bad\n\nimport {\n",
 	})
 	output := t.TempDir()
 	if err := run([]string{"--root", root, "--output-dir", output}); err != nil {

@@ -115,9 +115,9 @@ type GolangciLint {
       self.base = base ?? image
       self.includeExtraFiles = includeExtraFiles
       self.lint = lint
-      # A module whose source can't be found, such as one with a file that
-      # doesn't parse, must not fail this constructor, and every function with
-      # it: lintAll fails with the error when it runs.
+      # A module whose source can't be found, such as one with a file whose
+      # imports don't parse, must not fail this constructor, and every function
+      # with it: lintAll fails with the error when it runs.
       self.targets = self.modules(ws, includeSkipLint: false).map { mod =>
         let failure = mod.scanError(ws)
         LintTarget(
@@ -299,8 +299,8 @@ type GoModule {
   }
 
   """
-  Why this module's source patterns can't be found, such as a file that doesn't
-  parse or a local replace with no module, or null when they can.
+  Why this module's source patterns can't be found, such as a file whose imports
+  don't parse or a local replace with no module, or null when they can.
   """
   pub scanError(ws: Workspace!): String {
     let index = scan(ws)

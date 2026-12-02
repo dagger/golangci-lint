@@ -219,7 +219,7 @@ type E2e {
       .withNewFile("good/go.mod", "module example.com/good\n\ngo 1.25.0\n")
       .withNewFile("good/good.go", "// Package good is fine.\npackage good\n")
       .withNewFile("bad/go.mod", "module example.com/bad\n\ngo 1.25.0\n")
-      .withNewFile("bad/bad.go", "package bad\n\nfunc {\n")
+      .withNewFile("bad/bad.go", "package bad\n\nimport {\n")
       .asWorkspace
     let tool = golangciLint(ws: ws)
     let paths = tool.modules(ws).{{path}}.map { mod => mod.path }

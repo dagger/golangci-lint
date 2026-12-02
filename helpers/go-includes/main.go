@@ -2,18 +2,22 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"flag"
 	"fmt"
 	"go/parser"
+	"go/scanner"
 	"go/token"
 	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode"
 
 	"golang.org/x/mod/modfile"
@@ -70,8 +74,8 @@ func moduleFile(moduleRoot string) string {
 // writeAllDir writes each module's include patterns and, beside them, the
 // patterns of the trees inside it that its lint doesn't read
 // (moduleExcludeFile); or, for a module whose inputs can't be found, such as
-// one with a file that doesn't parse, why not (moduleErrorFile). Such a module
-// is its own failure: the others are written as usual.
+// one with a file whose imports don't parse, why not (moduleErrorFile). Such a
+// module is its own failure: the others are written as usual.
 func (index *localIndex) writeAllDir(dir string) error {
 	for _, moduleRoot := range index.moduleRoots {
 		includes, excludes, err := index.inputsFor(moduleRoot)
@@ -104,6 +108,15 @@ type localIndex struct {
 	moduleRoots     []string
 	moduleSet       map[string]bool
 	goFilesByModule map[string][]string
+	// embeds holds what each of those files embeds. A file is read once,
+	// however many modules' closures hold it.
+	embeds map[string]goFileEmbeds
+}
+
+// goFileEmbeds is a Go file's //go:embed directives, or why they can't be read.
+type goFileEmbeds struct {
+	directives []goDirective
+	err        error
 }
 
 func indexLocal(root string) (*localIndex, error) {
@@ -154,7 +167,39 @@ func indexLocal(root string) (*localIndex, error) {
 		}
 		index.goFilesByModule[moduleRoot] = append(index.goFilesByModule[moduleRoot], goFile)
 	}
+	index.readGoFiles()
 	return index, nil
+}
+
+// readGoFiles reads the modules' Go files, as many at a time as Go runs.
+func (index *localIndex) readGoFiles() {
+	var files []string
+	for _, moduleFiles := range index.goFilesByModule {
+		sort.Strings(moduleFiles)
+		files = append(files, moduleFiles...)
+	}
+
+	read := make([]goFileEmbeds, len(files))
+	running := make(chan struct{}, runtime.GOMAXPROCS(0))
+	var wg sync.WaitGroup
+	for i, filePath := range files {
+		running <- struct{}{}
+		wg.Go(func() {
+			defer func() { <-running }()
+			data, err := os.ReadFile(filepath.Join(index.root, filepath.FromSlash(filePath)))
+			if err != nil {
+				read[i].err = err
+				return
+			}
+			read[i].directives, read[i].err = goDirectivesInFile(filePath, data)
+		})
+	}
+	wg.Wait()
+
+	index.embeds = make(map[string]goFileEmbeds, len(files))
+	for i, filePath := range files {
+		index.embeds[filePath] = read[i]
+	}
 }
 
 func (index *localIndex) includesFor(moduleRoot string) ([]string, error) {
@@ -279,20 +324,13 @@ func (index *localIndex) excludesFor(closure map[string]bool) []string {
 }
 
 func (index *localIndex) directives(moduleRoot string) ([]goDirective, error) {
-	files := index.goFilesByModule[moduleRoot]
-	sort.Strings(files)
-
 	var directives []goDirective
-	for _, filePath := range files {
-		data, err := os.ReadFile(filepath.Join(index.root, filepath.FromSlash(filePath)))
-		if err != nil {
-			return nil, err
+	for _, filePath := range index.goFilesByModule[moduleRoot] {
+		file := index.embeds[filePath]
+		if file.err != nil {
+			return nil, file.err
 		}
-		fileDirectives, err := goDirectivesInFile(filePath, data)
-		if err != nil {
-			return nil, err
-		}
-		directives = append(directives, fileDirectives...)
+		directives = append(directives, file.directives...)
 	}
 	return directives, nil
 }
@@ -428,27 +466,39 @@ func isLocalReplace(replace *modfile.Replace) bool {
 	return replace.New.Version == "" && modfile.IsDirectoryPath(replace.New.Path)
 }
 
+// goDirectivesInFile returns a Go file's //go:embed directives. It reads the
+// file as go/build does: parsed only up to the end of its imports, so a syntax
+// error after them is the linter's to report, and only a file that mentions an
+// embed is read further, for its comments.
 func goDirectivesInFile(filePath string, data []byte) ([]goDirective, error) {
 	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, filePath, data, parser.ParseComments)
-	if err != nil {
+	if _, err := parser.ParseFile(fset, filePath, data, parser.ImportsOnly|parser.SkipObjectResolution); err != nil {
 		return nil, err
 	}
+	if !bytes.Contains(data, []byte("//go:embed")) {
+		return nil, nil
+	}
 
+	var comments scanner.Scanner
+	comments.Init(fset.AddFile(filePath, -1, len(data)), data, nil, scanner.ScanComments)
 	var directives []goDirective
-	for _, group := range file.Comments {
-		for _, comment := range group.List {
-			directive := goDirective{
-				filePath: filePath,
-				position: fset.Position(comment.Slash).String(),
-				comment:  comment.Text,
-			}
-			if directive.isEmbed() {
-				directives = append(directives, directive)
-			}
+	for {
+		pos, tok, text := comments.Scan()
+		if tok == token.EOF {
+			return directives, nil
+		}
+		if tok != token.COMMENT {
+			continue
+		}
+		directive := goDirective{
+			filePath: filePath,
+			position: fset.Position(pos).String(),
+			comment:  text,
+		}
+		if directive.isEmbed() {
+			directives = append(directives, directive)
 		}
 	}
-	return directives, nil
 }
 
 type goDirective struct {
