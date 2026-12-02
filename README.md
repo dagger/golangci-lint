@@ -18,7 +18,9 @@ linted separately, with diagnostics prefixed by its workspace-relative path.
 The modules and their sources are read when the module is made, from the
 workspace its constructor takes (injected on a direct call; a Dang caller
 passes `golangciLint(ws: ws)`). `lintAll` holds no workspace, so it is the same
-check until what it lints changes.
+check until what it lints changes. A module whose source can't be found, such
+as one with a file that doesn't parse, fails `lintAll` and its own lint when
+they run, and nothing else.
 
 Configure module selection in the consuming workspace's `dagger.toml`:
 

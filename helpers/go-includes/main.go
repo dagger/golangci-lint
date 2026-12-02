@@ -48,24 +48,36 @@ func run(cliArgs []string) error {
 }
 
 func moduleIncludeFile(moduleRoot string) string {
-	name := moduleRoot
-	if moduleRoot == "." {
-		name = "_root_"
-	}
-	return filepath.FromSlash(name) + ".inc"
+	return moduleFile(moduleRoot) + ".inc"
 }
 
+func moduleErrorFile(moduleRoot string) string {
+	return moduleFile(moduleRoot) + ".err"
+}
+
+func moduleFile(moduleRoot string) string {
+	if moduleRoot == "." {
+		return "_root_"
+	}
+	return filepath.FromSlash(moduleRoot)
+}
+
+// writeAllDir writes each module's include patterns, or, for a module whose
+// inputs can't be found, such as one with a file that doesn't parse, why not
+// (moduleErrorFile). Such a module is its own failure: the others are written
+// as usual.
 func (index *localIndex) writeAllDir(dir string) error {
 	for _, moduleRoot := range index.moduleRoots {
-		includes, err := index.includesFor(moduleRoot)
-		if err != nil {
-			return err
-		}
 		outPath := filepath.Join(dir, moduleIncludeFile(moduleRoot))
+		includes, err := index.includesFor(moduleRoot)
+		data := strings.Join(includes, "\n") + "\n"
+		if err != nil {
+			outPath = filepath.Join(dir, moduleErrorFile(moduleRoot))
+			data = err.Error()
+		}
 		if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
 			return err
 		}
-		data := strings.Join(includes, "\n") + "\n"
 		if err := os.WriteFile(outPath, []byte(data), 0o644); err != nil {
 			return err
 		}

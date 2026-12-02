@@ -191,6 +191,27 @@ type E2e {
     null
   }
 
+  # A module the include scan can't read fails what lints it, and nothing else:
+  # not the module's construction, its lookups or a selection without it.
+  pub scanErrorCheck: Void @check {
+    let ws = directory
+      .withNewFile("good/go.mod", "module example.com/good\n\ngo 1.25.0\n")
+      .withNewFile("good/good.go", "// Package good is fine.\npackage good\n")
+      .withNewFile("bad/go.mod", "module example.com/bad\n\ngo 1.25.0\n")
+      .withNewFile("bad/bad.go", "package bad\n\nfunc {\n")
+      .asWorkspace
+    let tool = golangciLint(ws: ws)
+    let paths = tool.modules(ws).{{path}}.map { mod => mod.path }
+    assert(paths.contains("good") and paths.contains("bad"), "a broken module broke discovery")
+    let whole = failureOf(tool.lintAll)
+    assert(whole.contains("bad/bad.go:3"), "lint-all did not report the parse error: " + whole)
+    let own = failureOf(tool.module(ws, "bad").lint(ws))
+    assert(own.contains("bad/bad.go:3"), "the module's lint did not report the parse error: " + own)
+    run(tool.module(ws, "good").lint(ws))
+    run(golangciLint(ws: ws, lint: ["!bad"]).lintAll)
+    null
+  }
+
   pub configCheck: Void @check {
     let source = directory
       .withNewFile("go.mod", "module example.com/config\n\ngo 1.25.0\n")

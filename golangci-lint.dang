@@ -115,8 +115,16 @@ type GolangciLint {
       self.base = base ?? image
       self.includeExtraFiles = includeExtraFiles
       self.lint = lint
+      # A module whose source can't be found, such as one with a file that
+      # doesn't parse, must not fail this constructor, and every function with
+      # it: lintAll fails with the error when it runs.
       self.targets = self.modules(ws, includeSkipLint: false).map { mod =>
-        LintTarget(goModule: mod, files: mod.source(ws))
+        let failure = mod.scanError(ws)
+        LintTarget(
+          goModule: mod,
+          scanError: failure,
+          files: if (failure == null) { mod.source(ws) } else { directory },
+        )
       }
       self
     }
@@ -187,6 +195,10 @@ type GolangciLint {
   Run golangci-lint in every selected Go module.
   """
   pub lintAll: Void @check {
+    let failures = targets.filter { target => target.scanError != null }
+    if (failures.length > 0) {
+      raise failures.map { target => target.goModule.path + ": " + (target.scanError ?? "") }.join("\n")
+    }
     let layers = targets.reduce(directory) { layers, target =>
       layers.withDirectory(
         target.goModule.path,
@@ -206,6 +218,10 @@ A module lintAll lints, with the source it is linted in.
 type LintTarget {
   pub goModule: GoModule!
   pub files: Directory!
+  """
+  Why the module's source can't be found, or null. files is empty then.
+  """
+  pub scanError: String
 }
 
 """
@@ -259,9 +275,36 @@ type GoModule {
   local go.mod replacements. Test/generate-only include directives are ignored.
   """
   pub includeDiscovered(ws: Workspace!): [String!]! {
-    # Every module computes the same helper container, so the engine scans the
-    # source snapshot once and each module reads only its own output file.
-    let index = base
+    let failure = scanError(ws)
+    if (failure != null) {
+      raise failure
+    } else {
+      scan(ws).file(scanName + ".inc").contents.split("\n").filter { pattern => pattern != "" }
+    }
+  }
+
+  """
+  Why this module's source patterns can't be found, such as a file that doesn't
+  parse or a local replace with no module, or null when they can.
+  """
+  pub scanError(ws: Workspace!): String {
+    let index = scan(ws)
+    if (index.exists(scanName + ".err")) {
+      index.file(scanName + ".err").contents
+    } else {
+      null
+    }
+  }
+
+  # What the scan writes this module's files as.
+  let scanName: String! {
+    if (path == ".") { "_root_" } else { path }
+  }
+
+  # Every module computes the same helper container, so the engine scans the
+  # source snapshot once and each module reads only its own output file.
+  let scan(ws: Workspace!): Directory! {
+    base
       .withDirectory("/helpers/go-includes", currentModule.source.directory("helpers/go-includes"))
       .withWorkdir("/helpers/go-includes")
       .withExec(["go", "build", "-o", "/usr/local/bin/go-includes", "."])
@@ -269,8 +312,6 @@ type GoModule {
       .withWorkdir("/ws")
       .withExec(["go-includes", "--output-dir", "/output"])
       .directory("/output")
-    index.file((if (path == ".") { "_root_" } else { path }) + ".inc")
-      .contents.split("\n").filter { pattern => pattern != "" }
   }
 
   """

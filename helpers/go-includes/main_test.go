@@ -133,6 +133,31 @@ func TestRunWritesRootAndNestedModules(t *testing.T) {
 	}
 }
 
+func TestRunRecordsAModulesError(t *testing.T) {
+	root := fixture(t, map[string]string{
+		"good/go.mod": "module example.com/good\n",
+		"bad/go.mod":  "module example.com/bad\n",
+		"bad/bad.go":  "package bad\n\nfunc {\n",
+	})
+	output := t.TempDir()
+	if err := run([]string{"--root", root, "--output-dir", output}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(output, "good.inc")); err != nil {
+		t.Errorf("a module beside a broken one has no includes: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(output, "bad.inc")); !os.IsNotExist(err) {
+		t.Errorf("a broken module has includes: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(output, "bad.err"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "bad/bad.go:3") {
+		t.Errorf("error does not say where: %s", data)
+	}
+}
+
 func TestRunRequiresOutput(t *testing.T) {
 	if err := run(nil); err == nil || !strings.Contains(err.Error(), "--output-dir is required") {
 		t.Fatalf("expected missing output error, got %v", err)
