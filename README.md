@@ -15,6 +15,11 @@ The module discovers `go.mod` files at or below the working directory, including
 the enclosing module when run from a subdirectory. Each selected Go module is
 linted separately, with diagnostics prefixed by its workspace-relative path.
 
+The modules and their sources are read when the module is made, from the
+workspace its constructor takes (injected on a direct call; a Dang caller
+passes `golangciLint(ws: ws)`). `lintAll` holds no workspace, so it is the same
+check until what it lints changes.
+
 Configure module selection in the consuming workspace's `dagger.toml`:
 
 ```toml
@@ -39,13 +44,14 @@ Go, golangci-lint, and any required system libraries installed. `version` and
 
 | Entry point | Purpose |
 | --- | --- |
-| `lintAll(ws)` | Lint all selected Go modules (`@check`). |
+| `lintAll` | Lint all selected Go modules (`@check`). |
 | `modules(ws)` | Discover Go modules; optionally filter by include/exclude patterns or skip selection. |
 | `module(ws, path)` | Find the Go module containing a directory. |
 | `module(...).lint(ws)` | Lint one module, respecting selection. |
 | `module(...).skipLint(ws)` | Inspect whether the module is excluded. |
 | `module(...).include(ws)` | Inspect workspace-root source patterns. |
 | `module(...).source(ws)` | Inspect the directory mounted for linting. |
+| `module(...).lintExec(files)` | The lint container over such a directory. |
 
 Source discovery preserves Go and C/C++ sources, nested module boundaries,
 `go:embed` assets, and transitive local `go.mod` replacements within the workspace.

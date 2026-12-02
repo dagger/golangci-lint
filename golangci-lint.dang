@@ -34,7 +34,17 @@ type GolangciLint {
   """
   pub exportArchives: Directory
 
+  # What lintAll lints. It is read when the module is made, so that lintAll
+  # holds no Workspace: it is the same check until what it lints changes.
+  let targets: [LintTarget!]!
+
   new(
+    """
+    Workspace whose selected Go modules lintAll lints: their discovery, the
+    source scan and each one's source are read from it when the module is
+    made. Auto-injected on a direct call; a module calling this one passes it.
+    """
+    ws: Workspace!,
     """
     golangci-lint version for the default Alpine image, without the v prefix.
     """
@@ -105,6 +115,9 @@ type GolangciLint {
       self.base = base ?? image
       self.includeExtraFiles = includeExtraFiles
       self.lint = lint
+      self.targets = self.modules(ws, includeSkipLint: false).map { mod =>
+        LintTarget(goModule: mod, files: mod.source(ws))
+      }
       self
     }
   }
@@ -173,11 +186,11 @@ type GolangciLint {
   """
   Run golangci-lint in every selected Go module.
   """
-  pub lintAll(ws: Workspace!): Void @check {
-    let layers = modules(ws, includeSkipLint: false).reduce(directory) { layers, mod =>
+  pub lintAll: Void @check {
+    let layers = targets.reduce(directory) { layers, target =>
       layers.withDirectory(
-        mod.path,
-        directory.withFile("go.mod", mod.lintExec(ws).file("go.mod")),
+        target.goModule.path,
+        directory.withFile("go.mod", target.goModule.lintExec(target.files).file("go.mod")),
       )
     }
     # Merge a file from each lint container to force all commands to run in
@@ -185,6 +198,14 @@ type GolangciLint {
     layers.sync
     null
   }
+}
+
+"""
+A module lintAll lints, with the source it is linted in.
+"""
+type LintTarget {
+  pub goModule: GoModule!
+  pub files: Directory!
 }
 
 """
@@ -276,7 +297,7 @@ type GoModule {
   """
   pub lint(ws: Workspace!): Void @check {
     if (skipLint(ws) == false) {
-      lintExec(ws).sync
+      lintExec(source(ws)).sync
     }
     null
   }
@@ -288,14 +309,18 @@ type GoModule {
   replaying findings cached by an earlier lint.
   """
   pub lintReport(ws: Workspace!): String! {
-    let ran = lintContainer(ws)
+    let ran = lintContainer(source(ws))
       .withMountedDirectory("/root/.cache/golangci-lint", directory)
       .withExec(lintCommand, expect: ReturnType.ANY)
     "exit code: " + toString(ran.exitCode) + "\n" + ran.stderr
   }
 
-  let lintExec(ws: Workspace!): Container! {
-    lintContainer(ws).withExec(lintCommand)
+  """
+  golangci-lint run in this module of files, a directory shaped like the
+  workspace that holds what the module's lint reads, such as source(ws).
+  """
+  pub lintExec(files: Directory!): Container! {
+    lintContainer(files).withExec(lintCommand)
   }
 
   let lintArgs: [String!]! {
@@ -325,7 +350,7 @@ type GoModule {
     }
   }
 
-  let lintContainer(ws: Workspace!): Container! {
+  let lintContainer(files: Directory!): Container! {
     let lintBase = if (exportArchives == null) {
       base
     } else {
@@ -338,7 +363,7 @@ type GoModule {
         .withEnvVariable("GOLANGCI_EXPORT_WORKDIR", "/tmp/export-driver")
     }
     lintBase
-      .withDirectory(".", source(ws))
+      .withDirectory(".", files)
       .withWorkdir(path)
   }
 
