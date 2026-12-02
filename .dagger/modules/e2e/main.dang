@@ -5,6 +5,7 @@ type E2e {
   let failurePath: String! = "testdata/go-module-lint-fail"
   let embedPath: String! = "testdata/go-module-with-testdata"
   let parentPath: String! = "fixtures/go-module-with-nested-module"
+  let workPath: String! = "fixtures/go-module-with-workspace"
   let emptyPath: String! = "testdata/go-module-empty"
   let driverPath: String! = "testdata/export-driver/app"
   let olderPath: String! = "testdata/export-driver/older"
@@ -91,10 +92,30 @@ type E2e {
     let files = mod.source(ws).glob("**/*")
     assert(files.contains(embedPath + "/embedded-assets/hidden/_secret.txt"), "all: embed directory was not mounted")
     assert(files.contains(failurePath + "/lint_fail.go") == false, "another module leaked into lint source")
+    let parent = golangciLint(ws: ws).module(ws, parentPath)
+    assert(parent.excludeDiscovered(ws) == [parentPath + "/nested/**"], "nested module was not excluded: " + parent.excludeDiscovered(ws).join(", "))
+    let parentFiles = parent.source(ws).glob("**/*")
+    assert(parentFiles.contains(parentPath + "/go.mod"), "parent module's go.mod was not mounted")
+    assert(parentFiles.contains(parentPath + "/parent_test.go"), "parent module's own file was not mounted")
+    assert(parentFiles.contains(parentPath + "/nested/include.go") == false, "nested module's Go file was mounted")
+    assert(parentFiles.contains(parentPath + "/nested/go.mod") == false, "nested module's go.mod was mounted")
+    let work = golangciLint(ws: ws).module(ws, workPath)
+    assert(work.excludeDiscovered(ws).length == 0, "a module the go.work names was excluded: " + work.excludeDiscovered(ws).join(", "))
+    let workFiles = work.source(ws).glob("**/*")
+    assert(workFiles.contains(workPath + "/go.work"), "go.work was not mounted")
+    assert(workFiles.contains(workPath + "/member/go.mod"), "a module the go.work names was not mounted")
+    assert(workFiles.contains(workPath + "/member/member.go"), "a module the go.work names has no Go files mounted")
+    assert(workFiles.contains(workPath + "/sibling/go.mod"), "a module the go.work names was not mounted")
     let extra = golangciLint(ws: ws, includeExtraFiles: ["LICENSE"]).module(ws, embedPath).source(ws)
     assert(extra.file("LICENSE").contents.contains("Apache License"), "extra include was not mounted")
     run(golangciLint(ws: ws).module(ws, "fixtures/go-module-with-replace").lint(ws))
     run(golangciLint(ws: ws).module(ws, parentPath).lint(ws))
+    # The member replaces the root, so its source holds the root's go.work, and
+    # Go loads every module that names from the member's directory.
+    let member = golangciLint(ws: ws).module(ws, workPath + "/member")
+    assert(member.source(ws).glob("**/*").contains(workPath + "/sibling/go.mod"), "a module the go.work of a module this one replaces names was not mounted")
+    run(work.lint(ws))
+    run(member.lint(ws))
     null
   }
 

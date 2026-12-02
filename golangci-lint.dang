@@ -284,6 +284,21 @@ type GoModule {
   }
 
   """
+  Patterns of the trees inside this module's source that linting it reads
+  nothing of: the modules nested in it, other than its local replacements. The
+  include patterns reach every Go file below the module's root, nested modules'
+  too; these leave them out.
+  """
+  pub excludeDiscovered(ws: Workspace!): [String!]! {
+    let failure = scanError(ws)
+    if (failure != null) {
+      raise failure
+    } else {
+      scan(ws).file(scanName + ".exc").contents.split("\n").filter { pattern => pattern != "" }
+    }
+  }
+
+  """
   Why this module's source patterns can't be found, such as a file that doesn't
   parse or a local replace with no module, or null when they can.
   """
@@ -308,7 +323,7 @@ type GoModule {
       .withDirectory("/helpers/go-includes", currentModule.source.directory("helpers/go-includes"))
       .withWorkdir("/helpers/go-includes")
       .withExec(["go", "build", "-o", "/usr/local/bin/go-includes", "."])
-      .withDirectory("/ws", ws.directory("/", include: ["**/*.go", "**/go.mod"]))
+      .withDirectory("/ws", ws.directory("/", include: ["**/*.go", "**/go.mod", "**/go.work"]))
       .withWorkdir("/ws")
       .withExec(["go-includes", "--output-dir", "/output"])
       .directory("/output")
@@ -330,7 +345,7 @@ type GoModule {
   Workspace-shaped source directory mounted for linting this module.
   """
   pub source(ws: Workspace!): Directory! {
-    ws.directory("/", include: include(ws))
+    ws.directory("/", include: include(ws), exclude: excludeDiscovered(ws))
   }
 
   """

@@ -52,14 +52,22 @@ Go, golangci-lint, and any required system libraries installed. `version` and
 | `module(...).lint(ws)` | Lint one module, respecting selection. |
 | `module(...).skipLint(ws)` | Inspect whether the module is excluded. |
 | `module(...).include(ws)` | Inspect workspace-root source patterns. |
+| `module(...).excludeDiscovered(ws)` | Inspect the nested module trees left out of that directory. |
 | `module(...).source(ws)` | Inspect the directory mounted for linting. |
 | `module(...).lintExec(files)` | The lint container over such a directory. |
 
-Source discovery preserves Go and C/C++ sources, nested module boundaries,
-`go:embed` assets, and transitive local `go.mod` replacements within the workspace.
+Source discovery preserves Go and C/C++ sources, `go:embed` assets, and
+transitive local `go.mod` replacements within the workspace, and the modules the
+`go.work` that Go finds from the linted module's directory names (the nearest one
+at its root or above it, in a module its source holds; no other `go.work` is
+mounted), with their own replacements. Modules nested
+in a module, other than those, are left out of its source: they are linted on
+their own, and an edit to one is not an edit to what the module lints.
 It includes `.golangci.yml`, `.golangci.yaml`, `.golangci.toml`, and
 `.golangci.json` configuration files. Use `includeExtraFiles` for additional
-inputs. Test- and generate-only include directives are ignored.
+inputs, except that a path inside a nested module that is left out is not
+mounted, whatever `includeExtraFiles` says. Test- and generate-only include
+directives are ignored.
 
 ## Development
 
