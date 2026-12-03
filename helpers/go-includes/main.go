@@ -3,7 +3,6 @@ package main
 
 import (
 	"bytes"
-	"errors"
 	"flag"
 	"fmt"
 	"go/parser"
@@ -108,6 +107,8 @@ type localIndex struct {
 	moduleRoots     []string
 	moduleSet       map[string]bool
 	goFilesByModule map[string][]string
+	// workDirs are the directories that hold a go.work.
+	workDirs map[string]bool
 	// embeds holds what each of those files embeds. A file is read once,
 	// however many modules' closures hold it.
 	embeds map[string]goFileEmbeds
@@ -124,6 +125,7 @@ func indexLocal(root string) (*localIndex, error) {
 		root:            root,
 		moduleSet:       map[string]bool{},
 		goFilesByModule: map[string][]string{},
+		workDirs:        map[string]bool{},
 	}
 	var goMods, goFiles []string
 	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
@@ -139,6 +141,8 @@ func indexLocal(root string) (*localIndex, error) {
 		}
 		rel = filepath.ToSlash(rel)
 		switch {
+		case d.Name() == "go.work":
+			index.workDirs[path.Dir(rel)] = true
 		case d.Name() == "go.mod":
 			goMods = append(goMods, rel)
 		case strings.HasSuffix(d.Name(), ".go"):
@@ -212,7 +216,6 @@ func (index *localIndex) includesFor(moduleRoot string) ([]string, error) {
 func (index *localIndex) inputsFor(moduleRoot string) (includes, excludes []string, _ error) {
 	queued := map[string]bool{moduleRoot: true}
 	queue := []string{moduleRoot}
-	workFollowed := false
 
 	for len(queue) > 0 {
 		module := queue[0]
@@ -245,26 +248,6 @@ func (index *localIndex) inputsFor(moduleRoot string) (includes, excludes []stri
 				queue = append(queue, nextModule)
 			}
 		}
-
-		if len(queue) == 0 && !workFollowed {
-			// With the replacements in, follow the go.work Go finds, and mount
-			// that one only: a module it adds could carry a go.work of its own
-			// that Go would find first.
-			workFollowed = true
-			workDir, members, err := index.nearestWorkModules(moduleRoot, queued)
-			if err != nil {
-				return nil, nil, err
-			}
-			if workDir != "" {
-				includes = append(includes, path.Join(workDir, "go.work"), path.Join(workDir, "go.work.sum"))
-			}
-			for _, member := range members {
-				if !queued[member] {
-					queued[member] = true
-					queue = append(queue, member)
-				}
-			}
-		}
 	}
 
 	deduped := make([]string, 0, len(includes))
@@ -276,16 +259,21 @@ func (index *localIndex) inputsFor(moduleRoot string) (includes, excludes []stri
 		seen[include] = true
 		deduped = append(deduped, include)
 	}
+	// Go may load any module that a go.work at the module's root or above it
+	// names. Rather than follow it, leave nothing out of such a module.
+	if _, underWork := containingModuleDir(index.workDirs, moduleRoot); underWork {
+		return deduped, nil, nil
+	}
 	return deduped, index.excludesFor(queued), nil
 }
 
 // excludesFor returns the pattern of each tree that linting a module reads
-// nothing of: the outermost modules nested in one of the closure (the module,
-// its local replacements, and the modules of the go.work Go finds from it) that
-// are not themselves in it. The include patterns reach every Go file below a module's
-// root, nested modules' too, so without this an edit to a module that is not
-// linted changes what is. A nested module that holds one of the closure's is
-// kept: leaving it out would take that one with it.
+// nothing of: the outermost modules nested in one of the closure (the module and
+// its local replacements) that are not themselves in it. The include patterns
+// reach every Go file below a module's root, nested modules' too, so without
+// this an edit to a module that is not linted changes what is. A nested module
+// that holds one of the closure's is kept: leaving it out would take that one
+// with it.
 func (index *localIndex) excludesFor(closure map[string]bool) []string {
 	under := func(root, of string) bool {
 		return of == "." || strings.HasPrefix(root, of+"/")
@@ -361,66 +349,6 @@ func (index *localIndex) replaceModules(moduleRoot string) ([]string, error) {
 	return roots, nil
 }
 
-// nearestWorkModules returns the directory of the go.work Go finds when it runs
-// in the module's directory, and the roots of the modules it names. That is the
-// nearest go.work at the module's root or above it, among the modules of the
-// closure: the source mounts that one go.work and no other, so it is the only
-// one Go can find. A go.work of a module the closure only depends on, below the
-// module or beside it, is never read: Go does not. The directory is empty when
-// there is none.
-func (index *localIndex) nearestWorkModules(moduleRoot string, closure map[string]bool) (string, []string, error) {
-	for dir := moduleRoot; ; dir = path.Dir(dir) {
-		if closure[dir] {
-			roots, found, err := index.workModules(dir)
-			if err != nil {
-				return "", nil, err
-			}
-			if found {
-				return dir, roots, nil
-			}
-		}
-		if dir == "." {
-			return "", nil, nil
-		}
-	}
-}
-
-// workModules returns the roots of the modules the go.work at the root of a
-// module names, if there is one: its use members and its local replacements.
-// Go loads every one of them from the mounted source.
-func (index *localIndex) workModules(moduleRoot string) (roots []string, found bool, _ error) {
-	workPath := path.Join(moduleRoot, "go.work")
-	data, err := os.ReadFile(filepath.Join(index.root, filepath.FromSlash(workPath)))
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, false, nil
-	}
-	if err != nil {
-		return nil, false, err
-	}
-	work, err := modfile.ParseWork(workPath, data, nil)
-	if err != nil {
-		return nil, false, err
-	}
-
-	var targets []string
-	for _, use := range work.Use {
-		targets = append(targets, use.Path)
-	}
-	for _, replace := range work.Replace {
-		if isLocalReplace(replace) {
-			targets = append(targets, replace.New.Path)
-		}
-	}
-	for _, target := range targets {
-		root := path.Join(path.Dir(workPath), strings.TrimSuffix(target, "/"))
-		if !index.moduleSet[root] {
-			return nil, false, fmt.Errorf("no Go module found for go.work target: %s", target)
-		}
-		roots = append(roots, root)
-	}
-	return roots, true, nil
-}
-
 func containingModuleDir(moduleSet map[string]bool, dir string) (string, bool) {
 	dir = path.Clean(strings.TrimPrefix(dir, "/"))
 	for {
@@ -455,6 +383,8 @@ func includeBasePatterns(moduleRoot string) []string {
 		"**/go.mod",
 		"go.sum",
 		"**/go.sum",
+		"go.work",
+		"go.work.sum",
 	}
 	for i, pattern := range patterns {
 		patterns[i] = path.Join(moduleRoot, pattern)

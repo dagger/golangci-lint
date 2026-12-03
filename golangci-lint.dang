@@ -287,7 +287,8 @@ type GoModule {
   Patterns of the trees inside this module's source that linting it reads
   nothing of: the modules nested in it, other than its local replacements. The
   include patterns reach every Go file below the module's root, nested modules'
-  too; these leave them out.
+  too; these leave them out. There are none when a go.work is at the module's
+  root or above it.
   """
   pub excludeDiscovered(ws: Workspace!): [String!]! {
     let failure = scanError(ws)
