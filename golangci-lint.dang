@@ -34,7 +34,17 @@ type GolangciLint {
   """
   pub exportArchives: Directory
 
+  # What lintAll lints. It is read when the module is made, so that lintAll
+  # holds no Workspace: it is the same check until what it lints changes.
+  let targets: [LintTarget!]!
+
   new(
+    """
+    Workspace whose selected Go modules lintAll lints: their discovery, the
+    source scan and each one's source are read from it when the module is
+    made. Auto-injected on a direct call; a module calling this one passes it.
+    """
+    ws: Workspace!,
     """
     golangci-lint version for the default Alpine image, without the v prefix.
     """
@@ -105,6 +115,17 @@ type GolangciLint {
       self.base = base ?? image
       self.includeExtraFiles = includeExtraFiles
       self.lint = lint
+      # A module whose source can't be found, such as one with a file whose
+      # imports don't parse, must not fail this constructor, and every function
+      # with it: lintAll fails with the error when it runs.
+      self.targets = self.modules(ws, includeSkipLint: false).map { mod =>
+        let failure = mod.scanError(ws)
+        LintTarget(
+          goModule: mod,
+          scanError: failure,
+          files: if (failure == null) { mod.source(ws) } else { directory },
+        )
+      }
       self
     }
   }
@@ -173,11 +194,15 @@ type GolangciLint {
   """
   Run golangci-lint in every selected Go module.
   """
-  pub lintAll(ws: Workspace!): Void @check {
-    let layers = modules(ws, includeSkipLint: false).reduce(directory) { layers, mod =>
+  pub lintAll: Void @check {
+    let failures = targets.filter { target => target.scanError != null }
+    if (failures.length > 0) {
+      raise failures.map { target => target.goModule.path + ": " + (target.scanError ?? "") }.join("\n")
+    }
+    let layers = targets.reduce(directory) { layers, target =>
       layers.withDirectory(
-        mod.path,
-        directory.withFile("go.mod", mod.lintExec(ws).file("go.mod")),
+        target.goModule.path,
+        directory.withFile("go.mod", target.goModule.lintExec(target.files).file("go.mod")),
       )
     }
     # Merge a file from each lint container to force all commands to run in
@@ -185,6 +210,18 @@ type GolangciLint {
     layers.sync
     null
   }
+}
+
+"""
+A module lintAll lints, with the source it is linted in.
+"""
+type LintTarget {
+  pub goModule: GoModule!
+  pub files: Directory!
+  """
+  Why the module's source can't be found, or null. files is empty then.
+  """
+  pub scanError: String
 }
 
 """
@@ -238,18 +275,59 @@ type GoModule {
   local go.mod replacements. Test/generate-only include directives are ignored.
   """
   pub includeDiscovered(ws: Workspace!): [String!]! {
-    # Every module computes the same helper container, so the engine scans the
-    # source snapshot once and each module reads only its own output file.
-    let index = base
+    let failure = scanError(ws)
+    if (failure != null) {
+      raise failure
+    } else {
+      scan(ws).file(scanName + ".inc").contents.split("\n").filter { pattern => pattern != "" }
+    }
+  }
+
+  """
+  Patterns of the trees inside this module's source that linting it reads
+  nothing of: the modules nested in it, other than its local replacements. The
+  include patterns reach every Go file below the module's root, nested modules'
+  too; these leave them out. There are none when a go.work is at the module's
+  root or above it.
+  """
+  pub excludeDiscovered(ws: Workspace!): [String!]! {
+    let failure = scanError(ws)
+    if (failure != null) {
+      raise failure
+    } else {
+      scan(ws).file(scanName + ".exc").contents.split("\n").filter { pattern => pattern != "" }
+    }
+  }
+
+  """
+  Why this module's source patterns can't be found, such as a file whose imports
+  don't parse or a local replace with no module, or null when they can.
+  """
+  pub scanError(ws: Workspace!): String {
+    let index = scan(ws)
+    if (index.exists(scanName + ".err")) {
+      index.file(scanName + ".err").contents
+    } else {
+      null
+    }
+  }
+
+  # What the scan writes this module's files as.
+  let scanName: String! {
+    if (path == ".") { "_root_" } else { path }
+  }
+
+  # Every module computes the same helper container, so the engine scans the
+  # source snapshot once and each module reads only its own output file.
+  let scan(ws: Workspace!): Directory! {
+    base
       .withDirectory("/helpers/go-includes", currentModule.source.directory("helpers/go-includes"))
       .withWorkdir("/helpers/go-includes")
       .withExec(["go", "build", "-o", "/usr/local/bin/go-includes", "."])
-      .withDirectory("/ws", ws.directory("/", include: ["**/*.go", "**/go.mod"]))
+      .withDirectory("/ws", ws.directory("/", include: ["**/*.go", "**/go.mod", "**/go.work"]))
       .withWorkdir("/ws")
       .withExec(["go-includes", "--output-dir", "/output"])
       .directory("/output")
-    index.file((if (path == ".") { "_root_" } else { path }) + ".inc")
-      .contents.split("\n").filter { pattern => pattern != "" }
   }
 
   """
@@ -268,7 +346,7 @@ type GoModule {
   Workspace-shaped source directory mounted for linting this module.
   """
   pub source(ws: Workspace!): Directory! {
-    ws.directory("/", include: include(ws))
+    ws.directory("/", include: include(ws), exclude: excludeDiscovered(ws))
   }
 
   """
@@ -276,7 +354,7 @@ type GoModule {
   """
   pub lint(ws: Workspace!): Void @check {
     if (skipLint(ws) == false) {
-      lintExec(ws).sync
+      lintExec(source(ws)).sync
     }
     null
   }
@@ -288,14 +366,18 @@ type GoModule {
   replaying findings cached by an earlier lint.
   """
   pub lintReport(ws: Workspace!): String! {
-    let ran = lintContainer(ws)
+    let ran = lintContainer(source(ws))
       .withMountedDirectory("/root/.cache/golangci-lint", directory)
       .withExec(lintCommand, expect: ReturnType.ANY)
     "exit code: " + toString(ran.exitCode) + "\n" + ran.stderr
   }
 
-  let lintExec(ws: Workspace!): Container! {
-    lintContainer(ws).withExec(lintCommand)
+  """
+  golangci-lint run in this module of files, a directory shaped like the
+  workspace that holds what the module's lint reads, such as source(ws).
+  """
+  pub lintExec(files: Directory!): Container! {
+    lintContainer(files).withExec(lintCommand)
   }
 
   let lintArgs: [String!]! {
@@ -325,7 +407,7 @@ type GoModule {
     }
   }
 
-  let lintContainer(ws: Workspace!): Container! {
+  let lintContainer(files: Directory!): Container! {
     let lintBase = if (exportArchives == null) {
       base
     } else {
@@ -338,7 +420,7 @@ type GoModule {
         .withEnvVariable("GOLANGCI_EXPORT_WORKDIR", "/tmp/export-driver")
     }
     lintBase
-      .withDirectory(".", source(ws))
+      .withDirectory(".", files)
       .withWorkdir(path)
   }
 

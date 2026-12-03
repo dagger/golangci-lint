@@ -5,6 +5,7 @@ type E2e {
   let failurePath: String! = "testdata/go-module-lint-fail"
   let embedPath: String! = "testdata/go-module-with-testdata"
   let parentPath: String! = "fixtures/go-module-with-nested-module"
+  let workPath: String! = "fixtures/go-module-with-workspace"
   let emptyPath: String! = "testdata/go-module-empty"
   let driverPath: String! = "testdata/export-driver/app"
   let olderPath: String! = "testdata/export-driver/older"
@@ -32,11 +33,11 @@ type E2e {
   }
 
   let selectsOut(ws: Workspace!, patterns: [String!]!, path: String!): Boolean! {
-    golangciLint(lint: patterns).module(ws, path, findUp: false).skipLint(ws)
+    golangciLint(ws: ws, lint: patterns).module(ws, path, findUp: false).skipLint(ws)
   }
 
   pub discoveryCheck(ws: Workspace!): Void @check {
-    let tool = golangciLint
+    let tool = golangciLint(ws: ws)
     let paths = tool.modules(ws).{{path}}.map { mod => mod.path }
     assert(paths.contains(parentPath), "parent module was not discovered")
     assert(paths.contains(parentPath + "/nested"), "nested module was not discovered")
@@ -52,7 +53,7 @@ type E2e {
     assert(below.contains(parentPath), "subdirectory discovery changed workspace-relative paths")
     let inside = ws.withWorkdir(embedPath + "/testdata")
     assert(tool.modules(inside).{{path}}.map { mod => mod.path }.contains(embedPath), "ancestor discovery failed")
-    run(tool.lintAll(inside))
+    run(golangciLint(ws: inside).lintAll)
 
     let included = tool.modules(ws, include: [embedPath + "/**"]).{{path}}
     assert(included.length == 1, "module include filter failed")
@@ -75,31 +76,51 @@ type E2e {
     assert(selectsOut(ws, ["**", "!docs", "docs/keep"], "docs/keep"), "include overrode exclusion")
     assert(selectsOut(ws, ["."], ".") == false, "root selection failed")
     assert(selectsOut(ws, ["."], "core"), "root selection leaked to another module")
-    let tool = golangciLint(lint: ["!" + failurePath])
+    let tool = golangciLint(ws: ws, lint: ["!" + failurePath])
     assert(tool.modules(ws).{{path}}.map { mod => mod.path }.contains(failurePath), "discovery hid skipped module")
     assert(tool.modules(ws, includeSkipLint: false).{{path}}.map { mod => mod.path }.contains(failurePath) == false, "skip filter failed")
     run(tool.module(ws, failurePath).lint(ws))
-    run(golangciLint(lint: ["!**"]).lintAll(ws))
+    run(golangciLint(ws: ws, lint: ["!**"]).lintAll)
     null
   }
 
   pub sourceCheck(ws: Workspace!): Void @check {
-    let mod = golangciLint.module(ws, embedPath)
+    let mod = golangciLint(ws: ws).module(ws, embedPath)
     let includes = mod.includeDiscovered(ws)
     assert(includes.contains(embedPath + "/embedded-assets/message.txt"), "embed include was lost")
     assert(includes.contains("LICENSE") == false, "test-only include leaked into lint source")
     let files = mod.source(ws).glob("**/*")
     assert(files.contains(embedPath + "/embedded-assets/hidden/_secret.txt"), "all: embed directory was not mounted")
     assert(files.contains(failurePath + "/lint_fail.go") == false, "another module leaked into lint source")
-    let extra = golangciLint(includeExtraFiles: ["LICENSE"]).module(ws, embedPath).source(ws)
+    let parent = golangciLint(ws: ws).module(ws, parentPath)
+    assert(parent.excludeDiscovered(ws) == [parentPath + "/nested/**"], "nested module was not excluded: " + parent.excludeDiscovered(ws).join(", "))
+    let parentFiles = parent.source(ws).glob("**/*")
+    assert(parentFiles.contains(parentPath + "/go.mod"), "parent module's go.mod was not mounted")
+    assert(parentFiles.contains(parentPath + "/parent_test.go"), "parent module's own file was not mounted")
+    assert(parentFiles.contains(parentPath + "/nested/include.go") == false, "nested module's Go file was mounted")
+    assert(parentFiles.contains(parentPath + "/nested/go.mod") == false, "nested module's go.mod was mounted")
+    let work = golangciLint(ws: ws).module(ws, workPath)
+    assert(work.excludeDiscovered(ws).length == 0, "a module the go.work names was excluded: " + work.excludeDiscovered(ws).join(", "))
+    let workFiles = work.source(ws).glob("**/*")
+    assert(workFiles.contains(workPath + "/go.work"), "go.work was not mounted")
+    assert(workFiles.contains(workPath + "/member/go.mod"), "a module the go.work names was not mounted")
+    assert(workFiles.contains(workPath + "/member/member.go"), "a module the go.work names has no Go files mounted")
+    assert(workFiles.contains(workPath + "/sibling/go.mod"), "a module the go.work names was not mounted")
+    let extra = golangciLint(ws: ws, includeExtraFiles: ["LICENSE"]).module(ws, embedPath).source(ws)
     assert(extra.file("LICENSE").contents.contains("Apache License"), "extra include was not mounted")
-    run(golangciLint.module(ws, "fixtures/go-module-with-replace").lint(ws))
-    run(golangciLint.module(ws, parentPath).lint(ws))
+    run(golangciLint(ws: ws).module(ws, "fixtures/go-module-with-replace").lint(ws))
+    run(golangciLint(ws: ws).module(ws, parentPath).lint(ws))
+    # The member replaces the root, so its source holds the root's go.work, and
+    # Go loads every module that names from the member's directory.
+    let member = golangciLint(ws: ws).module(ws, workPath + "/member")
+    assert(member.source(ws).glob("**/*").contains(workPath + "/sibling/go.mod"), "a module the go.work of a module this one replaces names was not mounted")
+    run(work.lint(ws))
+    run(member.lint(ws))
     null
   }
 
   pub lintAllCheck(ws: Workspace!): Void @check {
-    run(golangciLint(lint: ["!" + failurePath, "!" + emptyPath, "!testdata/export-driver"]).lintAll(ws))
+    run(golangciLint(ws: ws, lint: ["!" + failurePath, "!" + emptyPath, "!testdata/export-driver"]).lintAll)
   }
 
   # The findings in a lint report: golangci-lint's tab output, one line per
@@ -114,7 +135,7 @@ type E2e {
   # Archives for a module's packages and their tests' imports, written from
   # the go command's own export data: a stand-in for a per-package builder.
   let archivesFor(ws: Workspace!, path: String!): Directory! {
-    let mod = golangciLint(version: lintVersion, goVersion: lintGo).module(ws, path)
+    let mod = golangciLint(ws: ws, version: lintVersion, goVersion: lintGo).module(ws, path)
     mod.base
       .withFile("/usr/local/bin/golangci-export-driver", mod.exportDriver)
       .withDirectory("/src", mod.source(ws))
@@ -124,8 +145,8 @@ type E2e {
   }
 
   pub exportDriverFindingsCheck(ws: Workspace!): Void @check {
-    let plain = golangciLint(version: lintVersion, goVersion: lintGo).module(ws, driverPath).lintReport(ws)
-    let driven = golangciLint(version: lintVersion, goVersion: lintGo, exportArchives: archivesFor(ws, driverPath))
+    let plain = golangciLint(ws: ws, version: lintVersion, goVersion: lintGo).module(ws, driverPath).lintReport(ws)
+    let driven = golangciLint(ws: ws, version: lintVersion, goVersion: lintGo, exportArchives: archivesFor(ws, driverPath))
       .module(ws, driverPath).lintReport(ws)
     let want = findings(plain, driverPath)
     let got = findings(driven, driverPath)
@@ -148,8 +169,8 @@ type E2e {
   # type-check, so each fixture has one: in a package, or only in its test.
   pub exportDriverCompileErrorCheck(ws: Workspace!): Void @check {
     [compileErrorPath, testCompileErrorPath].map { path =>
-      let plain = golangciLint(version: lintVersion, goVersion: lintGo).module(ws, path).lintReport(ws)
-      let driven = golangciLint(version: lintVersion, goVersion: lintGo, exportArchives: archivesFor(ws, path))
+      let plain = golangciLint(ws: ws, version: lintVersion, goVersion: lintGo).module(ws, path).lintReport(ws)
+      let driven = golangciLint(ws: ws, version: lintVersion, goVersion: lintGo, exportArchives: archivesFor(ws, path))
         .module(ws, path).lintReport(ws)
       let want = findings(plain, path)
       assert(want.filter { f => f.contains("go:embed") }.length == 1, "fixture lost its compile error: " + plain)
@@ -164,17 +185,17 @@ type E2e {
   # variants included, and loads them from export data instead when an
   # edited package it analyzes imports them.
   pub exportDriverWarmCacheCheck(ws: Workspace!): Void @check {
-    let tool = golangciLint(version: lintVersion, goVersion: lintGo, exportArchives: archivesFor(ws, warmPath))
+    let tool = golangciLint(ws: ws, version: lintVersion, goVersion: lintGo, exportArchives: archivesFor(ws, warmPath))
     run(tool.module(ws, warmPath).lint(ws))
     let edited = ws.withNewFile(warmPath + "/q/q.go", "// Package q uses p.\npackage q\n\nimport \"example.com/warm/p\"\n\n// Q returns more than P.\nfunc Q() int { return p.P() + 2 }\n")
-    let editedTool = golangciLint(version: lintVersion, goVersion: lintGo, exportArchives: archivesFor(edited, warmPath))
+    let editedTool = golangciLint(ws: edited, version: lintVersion, goVersion: lintGo, exportArchives: archivesFor(edited, warmPath))
     run(editedTool.module(edited, warmPath).lint(edited))
     null
   }
 
   pub exportDriverDeclinesCheck(ws: Workspace!): Void @check {
-    let plain = golangciLint(version: lintVersion, goVersion: lintGo).module(ws, olderPath).lintReport(ws)
-    let driven = golangciLint(version: lintVersion, goVersion: lintGo, exportArchives: archivesFor(ws, olderPath))
+    let plain = golangciLint(ws: ws, version: lintVersion, goVersion: lintGo).module(ws, olderPath).lintReport(ws)
+    let driven = golangciLint(ws: ws, version: lintVersion, goVersion: lintGo, exportArchives: archivesFor(ws, olderPath))
       .module(ws, olderPath).lintReport(ws)
     let want = findings(plain, olderPath)
     assert(want.filter { f => f.contains("stdversion") or f.contains("requires go1.26") }.length == 1, "fixture lost its stdversion finding: " + plain)
@@ -184,10 +205,31 @@ type E2e {
   }
 
   pub failureCheck(ws: Workspace!): Void @check {
-    let failure = failureOf(golangciLint(lint: ["!" + emptyPath]).module(ws, failurePath).lint(ws))
+    let failure = failureOf(golangciLint(ws: ws, lint: ["!" + emptyPath]).module(ws, failurePath).lint(ws))
     assert(failure.contains("exit code: 1"), "lint did not report the fixture error: " + failure)
-    let allFailure = failureOf(golangciLint(lint: [failurePath]).lintAll(ws))
+    let allFailure = failureOf(golangciLint(ws: ws, lint: [failurePath]).lintAll)
     assert(allFailure.contains("exit code: 1"), "lint-all swallowed failure: " + allFailure)
+    null
+  }
+
+  # A module the include scan can't read fails what lints it, and nothing else:
+  # not the module's construction, its lookups or a selection without it.
+  pub scanErrorCheck: Void @check {
+    let ws = directory
+      .withNewFile("good/go.mod", "module example.com/good\n\ngo 1.25.0\n")
+      .withNewFile("good/good.go", "// Package good is fine.\npackage good\n")
+      .withNewFile("bad/go.mod", "module example.com/bad\n\ngo 1.25.0\n")
+      .withNewFile("bad/bad.go", "package bad\n\nimport {\n")
+      .asWorkspace
+    let tool = golangciLint(ws: ws)
+    let paths = tool.modules(ws).{{path}}.map { mod => mod.path }
+    assert(paths.contains("good") and paths.contains("bad"), "a broken module broke discovery")
+    let whole = failureOf(tool.lintAll)
+    assert(whole.contains("bad/bad.go:3"), "lint-all did not report the parse error: " + whole)
+    let own = failureOf(tool.module(ws, "bad").lint(ws))
+    assert(own.contains("bad/bad.go:3"), "the module's lint did not report the parse error: " + own)
+    run(tool.module(ws, "good").lint(ws))
+    run(golangciLint(ws: ws, lint: ["!bad"]).lintAll)
     null
   }
 
@@ -198,7 +240,7 @@ type E2e {
     let configs = [".golangci.yml", ".golangci.yaml", ".golangci.toml", ".golangci.json"]
     configs.map { name =>
       let ws = source.withNewFile(name, "invalid configuration").asWorkspace
-      let mod = golangciLint.module(ws, ".")
+      let mod = golangciLint(ws: ws).module(ws, ".")
       assert(mod.source(ws).file(name).contents == "invalid configuration", "configuration file missing: " + name)
       let failure = failureOf(mod.lint(ws))
       assert(failure.contains("exit code: 3"), "golangci-lint ignored " + name + ": " + failure)
@@ -207,24 +249,24 @@ type E2e {
   }
 
   pub baseCheck(ws: Workspace!): Void @check {
-    let custom = golangciLint.base
+    let custom = golangciLint(ws: ws).base
       .withEntrypoint(["false"])
       .withNewFile("/usr/local/bin/golangci-lint", "#!/bin/sh\necho custom-linter-used >&2\nexit 42\n", permissions: 493)
-    let tool = golangciLint(base: custom)
+    let tool = golangciLint(ws: ws, base: custom)
     assert(tool.version == null, "custom base exposed an assumed version")
-    assert(golangciLint.version == "2.11.4", "default version changed")
-    assert(golangciLint(version: "2.11.4").version == "2.11.4", "version override was lost")
+    assert(golangciLint(ws: ws).version == "2.11.4", "default version changed")
+    assert(golangciLint(ws: ws, version: "2.11.4").version == "2.11.4", "version override was lost")
     let conflict = {
-      golangciLint(version: "2.11.4", base: custom).version ?? "no error"
+      golangciLint(ws: ws, version: "2.11.4", base: custom).version ?? "no error"
     } rescue { err: Error => err.message }
     assert(conflict.contains("mutually exclusive"), "version and base conflict was accepted")
     let failure = failureOf(tool.module(ws, embedPath).lint(ws))
     assert(failure.contains("exit code: 42"), "custom base was ignored: " + failure)
     let goConflict = {
-      golangciLint(goVersion: lintGo, base: custom).version ?? "no error"
+      golangciLint(ws: ws, goVersion: lintGo, base: custom).version ?? "no error"
     } rescue { err: Error => err.message }
     assert(goConflict.contains("mutually exclusive"), "goVersion and base conflict was accepted")
-    let built = golangciLint(version: lintVersion, goVersion: lintGo)
+    let built = golangciLint(ws: ws, version: lintVersion, goVersion: lintGo)
     assert(built.goVersion == lintGo, "goVersion was lost")
     let reported = built.base.withExec(["golangci-lint", "version"]).stdout
     assert(reported.contains(lintVersion) and reported.contains("go" + lintGo), "golangci-lint was not built from source with Go " + lintGo + ": " + reported)
@@ -232,13 +274,13 @@ type E2e {
   }
 
   pub helperCheck(ws: Workspace!): Void @check {
-    golangciLint.base
+    golangciLint(ws: ws).base
       .withoutEntrypoint
       .withDirectory("/helper", ws.directory("/helpers/go-includes"))
       .withWorkdir("/helper")
       .withExec(["go", "test", "./..."])
       .sync
-    golangciLint(version: lintVersion, goVersion: lintGo).base
+    golangciLint(ws: ws, version: lintVersion, goVersion: lintGo).base
       .withoutEntrypoint
       .withDirectory("/src", ws.directory("/helpers/export-driver"))
       .withWorkdir("/src")
