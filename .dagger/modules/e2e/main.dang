@@ -220,16 +220,24 @@ type E2e {
       .withNewFile("good/good.go", "// Package good is fine.\npackage good\n")
       .withNewFile("bad/go.mod", "module example.com/bad\n\ngo 1.25.0\n")
       .withNewFile("bad/bad.go", "package bad\n\nimport {\n")
+      .withNewFile("worse/go.mod", "module example.com/worse\n\ngo 1.25.0\n\nrequire example.com/gone v0.0.0\n\nreplace example.com/gone => ../gone\n")
+      .withNewFile("worse/worse.go", "// Package worse replaces a module that is not there.\npackage worse\n")
       .asWorkspace
     let tool = golangciLint(ws: ws)
     let paths = tool.modules(ws).{{path}}.map { mod => mod.path }
-    assert(paths.contains("good") and paths.contains("bad"), "a broken module broke discovery")
+    assert(paths.contains("good") and paths.contains("bad") and paths.contains("worse"), "a broken module broke discovery")
+    # Each broken module is reported with its own error, in the modules' order.
     let whole = failureOf(tool.lintAll)
-    assert(whole.contains("bad/bad.go:3"), "lint-all did not report the parse error: " + whole)
+    let entries = whole.split("worse: ")
+    assert(entries.length == 2, "lint-all did not report the module with a missing replacement: " + whole)
+    let first = entries[0] ?? ""
+    let second = entries[1] ?? ""
+    assert(first.contains("bad: ") and first.contains("bad/bad.go:3"), "lint-all did not report the parse error first: " + whole)
+    assert(second.contains("no Go module found for local replace target: ../gone"), "lint-all did not report the missing replacement: " + whole)
     let own = failureOf(tool.module(ws, "bad").lint(ws))
     assert(own.contains("bad/bad.go:3"), "the module's lint did not report the parse error: " + own)
     run(tool.module(ws, "good").lint(ws))
-    run(golangciLint(ws: ws, lint: ["!bad"]).lintAll)
+    run(golangciLint(ws: ws, lint: ["!bad", "!worse"]).lintAll)
     null
   }
 

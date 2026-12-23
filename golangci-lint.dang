@@ -118,14 +118,10 @@ type GolangciLint {
       # A module whose source can't be found, such as one with a file whose
       # imports don't parse, must not fail this constructor, and every function
       # with it: lintAll fails with the error when it runs.
-      self.targets = self.modules(ws, includeSkipLint: false).map { mod =>
-        let failure = mod.scanError(ws)
-        LintTarget(
-          goModule: mod,
-          scanError: failure,
-          files: if (failure == null) { mod.source(ws) } else { directory },
-        )
-      }
+      # {{ }} makes the targets concurrently, keeping the modules' order.
+      self.targets = self.modules(ws, includeSkipLint: false)
+        .{{ lintTarget(ws) }}
+        .map { selected => selected.lintTarget }
       self
     }
   }
@@ -370,6 +366,17 @@ type GoModule {
       .withMountedDirectory("/root/.cache/golangci-lint", directory)
       .withExec(lintCommand, expect: ReturnType.ANY)
     "exit code: " + toString(ran.exitCode) + "\n" + ran.stderr
+  }
+
+  # This module as lintAll lints it. A scan that fails is returned, not raised.
+  let lintTarget(ws: Workspace!): LintTarget! {
+    let failure = scanError(ws)
+    let files = if (failure == null) { source(ws) } else { directory }
+    # Not unused: asking for the ID reads the source now, alongside the other
+    # modules' sources. Without it the engine asks for each module's source in
+    # turn as it encodes the constructor's result.
+    files.id
+    LintTarget(goModule: self, scanError: failure, files: files)
   }
 
   """
